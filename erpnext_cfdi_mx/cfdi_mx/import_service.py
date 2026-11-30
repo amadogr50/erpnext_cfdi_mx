@@ -258,8 +258,11 @@ def _preview_payload(doc) -> dict:
 	}
 
 
-def confirm_and_register(cfdi_name: str, receive_stock: bool = True) -> dict:
-	"""Create PR + PI + PE for a CFDI whose lines are all mapped/resolved."""
+def confirm_and_register(cfdi_name: str, receive_stock: bool = True, payment_date: str | None = None) -> dict:
+	"""Create PR + PI + PE for a CFDI whose lines are all mapped/resolved.
+
+	`payment_date` (opcional): fecha real del pago (estado de cuenta); por defecto, la del CFDI.
+	"""
 	doc = frappe.get_doc("CFDI Recibido", cfdi_name)
 	if doc.status == "Registrado":
 		raise PipelineError(_("Este CFDI ya fue registrado."))
@@ -288,7 +291,7 @@ def confirm_and_register(cfdi_name: str, receive_stock: bool = True) -> dict:
 		purchase_receipt = _create_purchase_receipt(doc, inventory_lines, settings)
 
 	purchase_invoice = _create_purchase_invoice(doc, doc.items, settings)
-	payment_entry = _create_payment_entry(doc, settings, purchase_invoice, total)
+	payment_entry = _create_payment_entry(doc, settings, purchase_invoice, total, payment_date)
 
 	doc.db_set(
 		{
@@ -594,7 +597,7 @@ def _add_tax_rows(pi, doc, settings) -> None:
 		)
 
 
-def _create_payment_entry(doc, settings, purchase_invoice: str, total: float) -> str:
+def _create_payment_entry(doc, settings, purchase_invoice: str, total: float, payment_date: str | None = None) -> str:
 	"""Payment Entry that settles the Purchase Invoice (PUE = already paid)."""
 	payment_account, mode = _resolve_payment_account(doc, settings)
 	pe = frappe.new_doc("Payment Entry")
@@ -614,7 +617,8 @@ def _create_payment_entry(doc, settings, purchase_invoice: str, total: float) ->
 	pe.paid_amount = total
 	pe.received_amount = total
 	pe.reference_no = f"{doc.serie or ''}{doc.folio or ''}".strip() or doc.uuid
-	pe.reference_date = _date_from(doc)
+	pe.posting_date = payment_date or _date_from(doc)
+	pe.reference_date = pe.posting_date
 	if mode:
 		pe.mode_of_payment = mode
 	# read the invoice's live outstanding (it is authoritative, not the XML total)

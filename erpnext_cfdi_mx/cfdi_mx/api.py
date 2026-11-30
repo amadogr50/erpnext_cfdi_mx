@@ -126,9 +126,11 @@ def create_rule_from_line(
 
 
 @frappe.whitelist()
-def confirm(cfdi_name: str, receive_stock: str = "1") -> dict:
+def confirm(cfdi_name: str, receive_stock: str = "1", payment_date: str = "") -> dict:
 	_require_importer()
-	return import_service.confirm_and_register(cfdi_name, receive_stock=receive_stock in ("1", "true", "True"))
+	return import_service.confirm_and_register(
+		cfdi_name, receive_stock=receive_stock in ("1", "true", "True"), payment_date=payment_date or None
+	)
 
 
 @frappe.whitelist()
