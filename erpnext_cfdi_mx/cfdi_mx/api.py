@@ -6,6 +6,8 @@ Every method here is callable from JavaScript; all of them require either the
 
 from __future__ import annotations
 
+import json
+
 import frappe
 from frappe import _
 
@@ -41,6 +43,7 @@ def create_rule_from_line(
 	create_item_name: str = "",
 	create_item_stock_uom: str = "",
 	create_item_tax_rate: str = "0%",
+	create_item_group: str = "",
 	expense_account: str = "",
 	conversion_factor: float = 1.0,
 	stock_uom: str = "",
@@ -104,9 +107,9 @@ def create_rule_from_line(
 			row.description,
 			supplier=doc.supplier,
 			is_inventory=True,
-			# mapper.create_rule auto-creates the Item when item is empty;
-			# here we pass the chosen name/uom so the created Item uses them
-			item=None,
+			# without an item, create_rule makes one with this name, group and unit
+			item_name=create_item_name,
+			item_group=create_item_group,
 			conversion_factor=conversion_factor or 1.0,
 			stock_uom=create_item_stock_uom,
 			tax_rate=create_item_tax_rate,
@@ -116,20 +119,43 @@ def create_rule_from_line(
 	else:
 		raise frappe.ValidationError(_("Decisión de mapeo inválida."))
 
-	# apply to the row within the CFDI doc
-	from .import_service import _apply_rule_to_row
-
-	_apply_rule_to_row(row, rule)
+	# The same product can come in several lines of the CFDI.
+	for r in doc.items:
+		if r.mapping_status == "Sin Regla" and mapper.normalize(r.description) == rule["normalized_key"]:
+			import_service._apply_rule_to_row(r, rule)
 	doc.save(ignore_permissions=True)
 
 	return import_service.preview(cfdi_name)
 
 
 @frappe.whitelist()
-def confirm(cfdi_name: str, receive_stock: str = "1", payment_date: str = "") -> dict:
+def receipt_candidates(cfdi_name: str) -> list[dict]:
+	"""Received purchases this CFDI could be the invoice of."""
 	_require_importer()
+	return import_service.receipt_candidates(cfdi_name)
+
+
+@frappe.whitelist()
+def confirm(
+	cfdi_name: str,
+	receive_stock: str = "1",
+	payment_date: str = "",
+	purchase_receipts: str = "",
+	paid: str = "",
+) -> dict:
+	"""`purchase_receipts`: JSON list; "[]" says it belongs to none, empty lets the server ask.
+	`paid`: "1" or "0"; empty takes it from the CFDI (PUE / PPD).
+	"""
+	_require_importer()
+	if isinstance(purchase_receipts, str):
+		purchase_receipts = json.loads(purchase_receipts) if purchase_receipts else None
+	yes = ("1", "true", "True")
 	return import_service.confirm_and_register(
-		cfdi_name, receive_stock=receive_stock in ("1", "true", "True"), payment_date=payment_date or None
+		cfdi_name,
+		receive_stock=str(receive_stock) in yes,
+		payment_date=payment_date or None,
+		purchase_receipts=purchase_receipts,
+		paid=(str(paid) in yes) if paid != "" else None,
 	)
 
 

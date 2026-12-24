@@ -7,20 +7,6 @@ from frappe.model.document import Document
 
 class CFDIRecibido(Document):
 	def validate(self):
-		if self.uuid:
-			dup = frappe.db.get_value(
-				"CFDI Recibido",
-				{"uuid": self.uuid, "name": ("!=", self.name), "is_duplicate": 0},
-				"name",
-			)
-			if dup and self.is_duplicate != 1:
-				self.is_duplicate = 1
-				self.validation_message = (
-					f"UUID ya registrado en {dup}. Confirma si es un envío repetido."
-				)
-			elif not dup:
-				self.is_duplicate = 0
-
 		if self.status == "Registrado":
 			for r in self.items:
 				if r.mapping_status in ("Sin Regla",):

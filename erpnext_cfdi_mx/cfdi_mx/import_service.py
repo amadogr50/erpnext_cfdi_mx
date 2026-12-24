@@ -1,5 +1,8 @@
 """Core import pipeline: parse XML -> preview lines with mapping states
--> (on confirm) create Purchase Receipt + Purchase Invoice + Payment Entry.
+-> (on confirm) create the Purchase Invoice and, if it was paid, its Payment Entry.
+
+Stock enters once: with the invoice itself, or with the Purchase Receipt that
+was made when the goods arrived, which the invoice is then linked to.
 
 All document creation is atomic per CFDI: if any step fails, the CFDI is
 marked "Error" and nothing partial is left submitted.
@@ -7,13 +10,15 @@ marked "Error" and nothing partial is left submitted.
 
 from __future__ import annotations
 
+import math
 import os
 from decimal import Decimal, ROUND_HALF_UP
 
 import frappe
 from frappe import _
+from frappe.utils import flt
 
-from . import mapper, supplier
+from . import matching, mapper, supplier
 from .normalizer import normalize_description
 from .parser import CFDIValidationError, parse_cfdi
 
@@ -21,6 +26,11 @@ from .parser import CFDIValidationError, parse_cfdi
 STATE_UNMAPPED = "Sin Regla"
 STATE_MAPPED = "Mapeado"
 STATE_NON_INVENTORY = "No Inventariable"
+
+# SAT tax codes
+TAX_IEPS = "003"
+# Payment method: "PUE" is paid at once, "PPD" is on credit.
+ON_CREDIT = "PPD"
 
 
 class PipelineError(frappe.ValidationError):
@@ -117,14 +127,17 @@ def analyze(cfdi_name: str) -> dict:
 			"uso_cfdi": data["receptor"].get("uso_cfdi", ""),
 		}
 	)
-	doc.iva_trasladado = _q(sum(t["importe"] for t in data["impuestos"]["trasladados"]))
+	transferred = data["impuestos"]["trasladados"]
+	doc.iva_trasladado = _q(sum(t["importe"] for t in transferred if t["impuesto"] != TAX_IEPS))
+	doc.ieps = _q(sum(t["importe"] for t in transferred if t["impuesto"] == TAX_IEPS))
 	doc.retenciones = _q(sum(t["importe"] for t in data["impuestos"]["retenciones"]))
 
 	# Duplicate UUID guard
 	dup = frappe.db.get_value(
-		"CFDI Recibido", {"uuid": doc.uuid, "name": ("!=", doc.name)}, "name"
+		"CFDI Recibido", {"uuid": doc.uuid, "name": ("!=", doc.name), "is_duplicate": 0}, "name"
 	)
-	doc.is_duplicate = 1 if dup else 0
+	invoice = _invoice_of(doc.uuid)
+	doc.is_duplicate = 1 if dup or invoice else 0
 
 	# Resolve supplier
 	supplier_name = None
@@ -136,7 +149,12 @@ def analyze(cfdi_name: str) -> dict:
 	doc.supplier = supplier_name
 
 	doc.data_ok = 1 if (result.ok and not doc.is_duplicate) else 0
-	doc.validation_message = "\n".join(result.errors + result.warnings)
+	already = []
+	if invoice:
+		already = [_("Este CFDI ya está en la factura {0}.").format(invoice)]
+	elif dup:
+		already = [_("Este CFDI ya se cargó en {0}.").format(dup)]
+	doc.validation_message = "\n".join(already + result.errors + result.warnings)
 	if result.errors:
 		doc.status = "Error"
 		doc.validation_message = "\n".join(result.errors)
@@ -166,15 +184,18 @@ def _build_item_child(c: dict) -> dict:
 	iva = [t for t in c.get("traslados", []) if t.get("impuesto") == "002"]
 	isr = [t for t in c.get("retenciones", []) if t.get("impuesto") in ("001", "019")]
 	iva_ret = [t for t in c.get("retenciones", []) if t.get("impuesto") == "002"]
+	ieps = [t for t in c.get("traslados", []) if t.get("impuesto") == TAX_IEPS]
 
 	return {
 		"clave_prod_serv": c.get("clave_prod_serv", ""),
-		"description": c.get("descripcion", ""),
+		"description": c.get("descripcion", "")[:140],  # what a name in ERPNext holds
 		"cfdi_unit": c.get("clave_unidad", ""),
 		"sat_unit_label": c.get("unidad", ""),
 		"quantity": c.get("cantidad", 0),
 		"unit_value": c.get("valor_unitario", 0),
 		"amount": c.get("importe", 0),
+		"discount": c.get("descuento", 0),
+		"ieps_amount": _q(sum(t["importe"] for t in ieps)),
 		"iva_rate": _q(iva[0]["tasa"] * 100) if iva else 0,
 		"iva_amount": _q(sum(t["importe"] for t in iva)),
 		"isr_rate": _q(isr[0]["tasa"] * 100) if isr else 0,
@@ -208,8 +229,16 @@ def _apply_rule_to_row(row, rule: dict) -> None:
 	if rule["is_inventory"] == 1 and rule.get("item"):
 		_set("stock_uom", rule.get("stock_uom"))
 		cf = rule.get("conversion_factor") or 1.0
+		quantity = _get("quantity")
+		stock_quantity = round(quantity * cf, 6)
+		# Eggs sold by weight: 11.14 kg x 16 are 178 pieces, not 178.24.
+		if quantity and round(stock_quantity) and frappe.get_cached_value(
+			"UOM", rule.get("stock_uom"), "must_be_whole_number"
+		):
+			stock_quantity = round(stock_quantity)
+			cf = stock_quantity / quantity
 		_set("conversion_factor", cf)
-		_set("stock_quantity", _q(_get("quantity") * cf))
+		_set("stock_quantity", stock_quantity)
 	else:
 		_set("expense_account", rule.get("expense_account"))
 
@@ -237,6 +266,7 @@ def _preview_payload(doc) -> dict:
 				"stock_uom": row.stock_uom,
 				"stock_quantity": row.stock_quantity,
 				"rule": row.rule,
+				"cost": _q(row.amount - (row.discount or 0) + (row.ieps_amount or 0)),
 			}
 		)
 		if row.mapping_status == STATE_UNMAPPED:
@@ -252,20 +282,133 @@ def _preview_payload(doc) -> dict:
 		"descuento": doc.descuento,
 		"total": doc.total,
 		"moneda": doc.moneda,
+		"on_credit": doc.metodo_pago == ON_CREDIT,
+		"validation_message": doc.validation_message,
 		"lines": lines,
 		"requires_mapping": requires_mapping,
 		"data_ok": doc.data_ok,
 	}
 
 
-def confirm_and_register(cfdi_name: str, receive_stock: bool = True, payment_date: str | None = None) -> dict:
-	"""Create PR + PI + PE for a CFDI whose lines are all mapped/resolved.
+def _invoice_of(uuid: str) -> str | None:
+	"""The invoice that already carries this CFDI, imported here or by hand."""
+	if not uuid:
+		return None
+	return frappe.db.get_value(
+		"Purchase Invoice", {"docstatus": ("<", 2), "remarks": ("like", f"%{uuid}%")}, "name"
+	)
 
-	`payment_date` (opcional): fecha real del pago (estado de cuenta); por defecto, la del CFDI.
+
+def _invoice_quantities(lines) -> list[dict]:
+	return [
+		{"key": r.name, "item": r.item, "qty": flt(r.quantity) * (flt(r.conversion_factor) or 1.0)}
+		for r in lines
+	]
+
+
+def _received_rows(receipts: list[str]) -> list:
+	"""Rows of these receipts with what is left to invoice, in stock units."""
+	if not receipts:
+		return []
+	rows = frappe.get_all(
+		"Purchase Receipt Item",
+		filters={"parent": ("in", receipts), "docstatus": 1},
+		fields=[
+			"name", "parent", "item_code as item", "item_name", "stock_qty", "returned_qty", "uom",
+			"conversion_factor", "rate", "warehouse", "purchase_order", "purchase_order_item",
+		],
+		order_by="parent asc, idx asc",
+		limit_page_length=0,
+	)
+	billed: dict = {}
+	for row in frappe.get_all(
+		"Purchase Invoice Item",
+		filters={"pr_detail": ("in", [r.name for r in rows] or [""]), "docstatus": 1},
+		fields=["pr_detail", "stock_qty"],
+		limit_page_length=0,
+	):
+		billed[row.pr_detail] = billed.get(row.pr_detail, 0) + row.stock_qty
+	for row in rows:
+		row.qty = flt(row.stock_qty) - flt(row.returned_qty) - billed.get(row.name, 0)
+	return [row for row in rows if row.qty > matching.TOLERANCE]
+
+
+def receipt_candidates(cfdi_name: str) -> list[dict]:
+	"""Purchases of this supplier that were received and still wait for their invoice.
+
+	The ones whose items and quantities are the same as the invoice go first.
 	"""
-	doc = frappe.get_doc("CFDI Recibido", cfdi_name)
+	return _candidates(frappe.get_doc("CFDI Recibido", cfdi_name))
+
+
+def _candidates(doc) -> list[dict]:
+	receipts = frappe.get_all(
+		"Purchase Receipt",
+		filters={"supplier": doc.supplier, "docstatus": 1, "is_return": 0, "per_billed": ("<", 100)},
+		fields=["name", "posting_date", "grand_total"],
+		order_by="posting_date desc, creation desc",
+		limit_page_length=0,
+	)
+	# Receipts made by earlier versions were invoiced without being linked: ERPNext
+	# still shows them as "To Bill", but they are not waiting for anything.
+	invoiced = set(
+		frappe.get_all(
+			"CFDI Recibido",
+			filters={"status": "Registrado", "purchase_receipt": ("in", [r.name for r in receipts] or [""])},
+			pluck="purchase_receipt",
+		)
+	)
+	linked = set(
+		frappe.get_all(
+			"Purchase Invoice Item",
+			filters={"docstatus": 1, "purchase_receipt": ("in", list(invoiced) or [""])},
+			pluck="purchase_receipt",
+		)
+	)
+	lines = _invoice_quantities([r for r in doc.items if r.mapping_status == STATE_MAPPED])
+	candidates = []
+	for receipt in receipts:
+		if receipt.name in invoiced - linked:
+			continue
+		rows = _received_rows([receipt.name])
+		if not {r.item for r in rows} & {line["item"] for line in lines}:
+			continue
+		items = matching.compare(lines, rows)
+		candidates.append(
+			{
+				"purchase_receipt": receipt.name,
+				"date": str(receipt.posting_date),
+				"total": receipt.grand_total,
+				"exact": all(not i["difference"] for i in items),
+				"items": items,
+			}
+		)
+	return sorted(candidates, key=lambda c: not c["exact"])
+
+
+def confirm_and_register(
+	cfdi_name: str,
+	receive_stock: bool = True,
+	payment_date: str | None = None,
+	purchase_receipts: list[str] | None = None,
+	paid: bool | None = None,
+) -> dict:
+	"""Register the purchase of a CFDI whose lines are all mapped/resolved.
+
+	`purchase_receipts`: the receipts this invoice belongs to, so its goods do not
+	enter stock again; [] when it belongs to none. With None, it stops if there is
+	any that could match, because only the user knows.
+	`receive_stock`: whether the goods of an invoice without receipts enter stock now.
+	`payment_date`: real payment date (bank statement); the CFDI date by default.
+	`paid`: by default, what the CFDI says (PUE = paid, PPD = on credit).
+	"""
+	# Locked, so a second tap waits and finds it already registered.
+	doc = frappe.get_doc("CFDI Recibido", cfdi_name, for_update=True)
 	if doc.status == "Registrado":
 		raise PipelineError(_("Este CFDI ya fue registrado."))
+	invoice = _invoice_of(doc.uuid)
+	if invoice:
+		raise PipelineError(_("Este CFDI ya está en la factura {0}.").format(invoice))
 	if not doc.data_ok or doc.is_duplicate:
 		raise PipelineError(_("El CFDI no pasó la validación (data_ok={0}, duplicado={1}).").format(doc.data_ok, doc.is_duplicate))
 	if not doc.supplier:
@@ -282,32 +425,70 @@ def confirm_and_register(cfdi_name: str, receive_stock: bool = True, payment_dat
 	if not company or not settings.default_warehouse:
 		raise PipelineError(_("Configura CFDI Mapper Settings (compañía y almacén de recepción) primero."))
 
-	total = doc.total
 	inventory_lines = [r for r in doc.items if r.mapping_status == STATE_MAPPED]
-	expense_lines = [r for r in doc.items if r.mapping_status == STATE_NON_INVENTORY]
+	if purchase_receipts is None and inventory_lines:
+		waiting = [c["purchase_receipt"] for c in _candidates(doc)]
+		if waiting:
+			raise PipelineError(
+				_("Hay compras de este proveedor que esperan factura ({0}). Indica si este CFDI es de alguna.").format(
+					", ".join(waiting)
+				)
+			)
+	receipts = list(dict.fromkeys(purchase_receipts or []))
+	_check_receipts(doc, receipts)
+	if paid is None:
+		paid = doc.metodo_pago != ON_CREDIT
 
-	purchase_receipt = None
-	if receive_stock and inventory_lines:
-		purchase_receipt = _create_purchase_receipt(doc, inventory_lines, settings)
-
-	purchase_invoice = _create_purchase_invoice(doc, doc.items, settings)
-	payment_entry = _create_payment_entry(doc, settings, purchase_invoice, total, payment_date)
+	invoice, not_received = _create_purchase_invoice(
+		doc, settings, receipts, update_stock=bool(receive_stock and inventory_lines and not receipts)
+	)
+	# What was paid when buying is already an advance on the invoice.
+	payment_entry = None
+	if paid and not invoice.advances and flt(invoice.outstanding_amount) > 0:
+		payment_entry = _create_payment_entry(doc, settings, invoice.name, doc.total, payment_date)
+	for item in {r.item for r in inventory_lines}:
+		_remember_supplier(item, doc.supplier)
 
 	doc.db_set(
 		{
 			"status": "Registrado",
-			"purchase_receipt": purchase_receipt or "",
-			"purchase_invoice": purchase_invoice,
-			"payment_entry": payment_entry,
+			"purchase_receipt": receipts[0] if receipts else "",
+			"purchase_invoice": invoice.name,
+			"payment_entry": payment_entry or "",
 		}
 	)
 	return {
 		"cfdi": doc.name,
-		"purchase_receipt": purchase_receipt,
-		"purchase_invoice": purchase_invoice,
+		"purchase_receipt": receipts[0] if receipts else None,
+		"purchase_receipts": receipts,
+		"purchase_invoice": invoice.name,
 		"payment_entry": payment_entry,
-		"total": total,
+		"total": doc.total,
+		"outstanding": flt(frappe.db.get_value("Purchase Invoice", invoice.name, "outstanding_amount")),
+		"not_received": not_received,
 	}
+
+
+def _check_receipts(doc, receipts: list[str]) -> None:
+	for name in receipts:
+		receipt = frappe.db.get_value(
+			"Purchase Receipt", name, ["supplier", "docstatus", "is_return"], as_dict=True
+		)
+		if not receipt or receipt.docstatus != 1 or receipt.is_return:
+			raise PipelineError(_("La recepción {0} no existe o no está confirmada.").format(name))
+		if receipt.supplier != doc.supplier:
+			raise PipelineError(_("La recepción {0} es de otro proveedor.").format(name))
+
+
+def _remember_supplier(item: str, supplier_name: str) -> None:
+	"""Keep in the item who sells it."""
+	row = {"parent": item, "parenttype": "Item", "parentfield": "supplier_items"}
+	if frappe.db.exists("Item Supplier", {**row, "supplier": supplier_name}):
+		return
+	frappe.get_doc(
+		{"doctype": "Item Supplier", **row, "supplier": supplier_name, "idx": frappe.db.count("Item Supplier", row) + 1}
+	).insert(ignore_permissions=True)
+	frappe.clear_document_cache("Item", item)
 
 
 # ---------------------------------------------------------------------------
@@ -342,45 +523,23 @@ def _purchase_uom(r) -> str:
 	return r.stock_uom or "Units"
 
 
-def _create_purchase_receipt(doc, lines, settings) -> str:
-	pr = frappe.new_doc("Purchase Receipt")
-	pr.supplier = doc.supplier
-	pr.company = settings.company
-	pr.currency = doc.moneda
-	if doc.moneda != "MXN":
-		pr.conversion_rate = doc.tipo_cambio or 1.0
-	pr.posting_date = _date_from(doc)
-	pr.set_posting_time = 1
-	pr.remarks = f"CFDI {doc.serie or ''}{doc.folio or ''} - {doc.uuid}"
-
-	for r in lines:
-		item_code = r.item
-		if not item_code:
-			raise PipelineError(_("Línea '{0}' mapeada sin Item canónico.").format(r.description))
-		warehouse = settings.default_warehouse or frappe.db.get_value("Item", item_code, "default_warehouse")
-		factor = r.conversion_factor or 1.0
-		pr.append(
-			"items",
-			{
-				"item_code": item_code,
-				"item_name": r.description,
-				"qty": r.quantity,
-				"uom": _purchase_uom(r),
-				"stock_uom": r.stock_uom,
-				"conversion_factor": factor,
-				"rate": r.unit_value,
-				"amount": _q(r.quantity * r.unit_value),
-				"warehouse": warehouse,
-				"cost_center": _default_cost_center(settings.company),
-			},
+def _warehouse_for(item_code: str, settings) -> str:
+	"""Warehouse of the item's group (or its parents), or the one in the settings."""
+	group = frappe.db.get_value("Item", item_code, "item_group")
+	while group:
+		warehouse = frappe.db.get_value(
+			"Item Default",
+			{"parenttype": "Item Group", "parent": group, "company": settings.company},
+			"default_warehouse",
 		)
-	pr.flags.ignore_validate = False
-	pr.insert(ignore_mandatory=True)
-	pr.submit()
-	return pr.name
+		if warehouse:
+			return warehouse
+		group = frappe.db.get_value("Item Group", group, "parent_item_group")
+	return settings.default_warehouse
 
 
-def _create_purchase_invoice(doc, lines, settings) -> str:
+def _create_purchase_invoice(doc, settings, receipts: list[str], update_stock: bool):
+	"""Returns the submitted invoice and what it charges that has not arrived."""
 	pi = frappe.new_doc("Purchase Invoice")
 	pi.supplier = doc.supplier
 	pi.company = settings.company
@@ -394,115 +553,165 @@ def _create_purchase_invoice(doc, lines, settings) -> str:
 	pi.remark = f"CFDI {pi.bill_no} UUID {doc.uuid}"
 	pi.remarks = pi.remark
 	pi.is_return = 0
-	pi.update_stock = 0  # stock is recorded by the Purchase Receipt
+	pi.update_stock = 1 if update_stock else 0
 	# The CFDI total is exact to the cent: never round the payable to whole pesos.
 	pi.disable_rounded_total = 1
-	# CFDI discount is header-level. ERPNext's header discount re-distributes per
-	# line with rounding (can drift cents) — instead we fold the discount into
-	# the unit rates so net_total/grand_total match the XML exactly.
-	disc_shares = _distribute_discount(lines, doc.descuento)
 
-	for r in lines:
-		share = disc_shares.get(r.name, 0.0)
-		if r.mapping_status == STATE_MAPPED:
-			factor = r.conversion_factor or 1.0
-			purchase_qty = r.quantity or 1.0
-			net_amt = _q(r.amount - share)  # exact after discount
-			rate = net_amt / purchase_qty  # price per purchase (CFDI) unit
+	discounts = _line_discounts(doc.items, doc.descuento)
+	# IEPS is part of what the item costs; IVA is not, it goes in its own tax row.
+	cost = {r.name: _q(r.amount - discounts.get(r.name, 0.0) + (r.ieps_amount or 0)) for r in doc.items}
+	received = {row.name: row for row in _received_rows(receipts)}
+	inventory_lines = [r for r in doc.items if r.mapping_status == STATE_MAPPED]
+	matched: dict = {}
+	for part in matching.allocate(_invoice_quantities(inventory_lines), list(received.values())):
+		matched.setdefault(part["key"], []).append(part)
+	if receipts and not any(part["received"] for parts in matched.values() for part in parts):
+		raise PipelineError(_("Ningún artículo de este CFDI está en la compra que elegiste."))
+
+	not_received = []
+	for r in doc.items:
+		common = {"item_name": r.description, "cost_center": _default_cost_center(settings.company)}
+		if r.mapping_status != STATE_MAPPED:
 			row = {
-				"item_code": r.item,
-				"item_name": r.description,
-				"qty": purchase_qty,
-				"uom": _purchase_uom(r),
-				"stock_uom": r.stock_uom,
-				"conversion_factor": factor,
-				"rate": rate,
-				"amount": _q(purchase_qty * rate),
-				"cost_center": _default_cost_center(settings.company),
-			}
-			pi.append("items", row)
-		else:
-			item_code = _expense_item(r)
-			net_amt = _q(r.amount - share)
-			row = {
-				"item_code": item_code,
-				"item_name": r.description,
+				**common,
+				"item_code": _expense_item(r),
 				"qty": 1,
-				"rate": net_amt,
-				"amount": net_amt,
-				"cost_center": _default_cost_center(settings.company),
+				"rate": cost[r.name],
 			}
 			if r.expense_account:
 				row["expense_account"] = r.expense_account
 			pi.append("items", row)
-
-	# Cent-exact reconciliation: the child-table rate is fixed at 2dp and the
-	# server recomputes amount = qty*rate, so spreading a header discount over
-	# rates can drift cents. Simulate the server arithmetic and add one explicit
-	# non-stock "rounding adjustment" line for the residual (delta >= 1 cent).
-	tax_total = _q(
-		sum(r.iva_amount for r in lines)
-		- sum((r.isr_amount or 0) + (r.iva_ret_amount or 0) for r in lines)
-	)
-	server_total = _q(
-		sum(_q(_q(i.qty or 0) * _q(i.rate or 0)) for i in pi.items) + tax_total
-	)
-	delta = _q((doc.total or 0) - server_total)
-	if abs(delta) >= 0.01:
-		# Prefer an exact seat: a qty=1 (non-inventory) line takes the delta in
-		# its rate — stays positive, no Selling-Settings flag needed.
-		seat = next((i for i in pi.items if (i.qty or 0) == 1), None)
-		if seat and (seat.rate + delta) > 0:
-			seat.rate = _q(seat.rate + delta)
-			seat.amount = seat.rate
-		elif delta > 0:
-			adj_code = _expense_item_described("Ajuste redondeo CFDI")
+			continue
+		if not r.item:
+			raise PipelineError(_("Línea '{0}' mapeada sin Item canónico.").format(r.description))
+		parts = matched.get(r.name) if receipts else None
+		if not parts:
 			pi.append(
 				"items",
 				{
-					"item_code": adj_code,
+					**common,
+					"item_code": r.item,
+					"qty": r.quantity or 1.0,
+					"uom": _purchase_uom(r),
+					"stock_uom": r.stock_uom,
+					"conversion_factor": r.conversion_factor or 1.0,
+					"rate": cost[r.name] / (r.quantity or 1.0),
+					"warehouse": _warehouse_for(r.item, settings),
+				},
+			)
+			continue
+		amounts = matching.split_amount(cost[r.name], [part["qty"] for part in parts])
+		for part, amount in zip(parts, amounts, strict=True):
+			source = received.get(part["received"])
+			if source:
+				# In the units of the receipt, which is what ERPNext compares.
+				factor = flt(source.conversion_factor) or 1.0
+				qty = part["qty"] / factor
+				extra = {
+					"uom": source.uom,
+					"conversion_factor": factor,
+					"warehouse": source.warehouse,
+					"purchase_receipt": source.parent,
+					"pr_detail": source.name,
+					"purchase_order": source.purchase_order,
+					"po_detail": source.purchase_order_item,
+				}
+			else:
+				qty = part["qty"] / (r.conversion_factor or 1.0)
+				extra = {
+					"uom": _purchase_uom(r),
+					"conversion_factor": r.conversion_factor or 1.0,
+					"warehouse": _warehouse_for(r.item, settings),
+				}
+				not_received.append({"item": r.item, "qty": round(part["qty"], 3), "stock_uom": r.stock_uom})
+			pi.append(
+				"items",
+				{**common, "item_code": r.item, "stock_uom": r.stock_uom, "qty": qty, "rate": amount / qty, **extra},
+			)
+
+	_add_tax_rows(pi, doc, settings)
+	_add_advances(pi, doc, receipts)
+	pi.flags.ignore_mandatory = True
+	pi.insert()
+	_match_total(pi, doc.total, settings)
+	pi.submit()
+	return pi, not_received
+
+
+def _match_total(pi, total: float, settings) -> None:
+	"""Make the invoice total the same as the XML, to the cent.
+
+	ERPNext computes amount = qty x rate with rounded rates, so a few cents can be
+	off. More than what rounding explains means something of the CFDI was left out.
+	"""
+	most = 0.02 + sum(0.005 * (abs(flt(i.qty)) + 1) for i in pi.items)
+	for attempt in range(3):
+		delta = _q(flt(total) - flt(pi.grand_total))
+		if abs(delta) < 0.01:
+			return
+		if attempt == 0 and abs(delta) > most:
+			raise PipelineError(
+				_("El CFDI suma {0} y sus líneas {1}. Reprocésalo; si sigue igual, trae un cargo que no se reconoce.").format(
+					total, pi.grand_total
+				)
+			)
+		seat = next((i for i in pi.items if flt(i.qty) == 1 and flt(i.rate) + delta > 0), None)
+		if seat:
+			seat.rate = _q(seat.rate + delta)
+		elif delta > 0:
+			pi.append(
+				"items",
+				{
+					"item_code": _expense_item_described("Ajuste redondeo CFDI"),
 					"item_name": "Ajuste de redondeo CFDI",
 					"qty": 1,
-					"rate": _q(delta),
-					"amount": _q(delta),
+					"rate": delta,
 					"expense_account": _default_expense_account(settings.company),
 					"cost_center": _default_cost_center(settings.company),
 				},
 			)
 		else:
-			# Negative delta without a qty=1 seat: absorb it into the line with
-			# the largest amount (distribute per its qty), keeping rates positive.
-			# Retry once more with the same target if the rate rounding drifts again.
-			target = max(pi.items, key=lambda i: (i.amount or 0))
-			absorbed = False
-			for attempt in range(3):
-				qty = target.qty or 1
-				rate_adj = _q(delta / qty)
-				if (target.rate + rate_adj) > 0:
-					target.rate = _q(target.rate + rate_adj)
-					target.amount = _q(qty * target.rate)
-					new_server = _q(
-						sum(_q(_q(i.qty or 0) * _q(i.rate or 0)) for i in pi.items) + tax_total
-					)
-					delta = _q((doc.total or 0) - new_server)
-					if abs(delta) < 0.01:
-						absorbed = True
-						break
-				else:
-					break
-			if not absorbed:
-				raise PipelineError(
-					_(
-						"El CFDI queda {0:+.2f} por debajo de sus líneas (redondeo). "
-						"Revisa las reglas de conversión de esta factura o ajusta un rate manualmente."
-					).format(delta)
-				)
+			# Lower the largest line just enough; the cents left over go in the next round.
+			target = max(pi.items, key=lambda i: flt(i.amount))
+			target.rate = _q(target.rate - math.ceil(-delta / flt(target.qty) * 100 - 1e-9) / 100)
+		pi.save()
+	if abs(_q(flt(total) - flt(pi.grand_total))) >= 0.01:
+		raise PipelineError(_("No se pudo cuadrar la factura con el total del CFDI ({0}).").format(total))
 
-	_add_tax_rows(pi, doc, settings)
-	pi.flags.ignore_mandatory = True
-	pi.insert()
-	pi.submit()
-	return pi.name
+
+def _add_advances(pi, doc, receipts: list[str]) -> None:
+	"""Apply what was paid when buying: payments that name one of these receipts."""
+	if not receipts:
+		return
+	left = flt(doc.total)
+	for payment in frappe.get_all(
+		"Payment Entry",
+		filters={
+			"docstatus": 1,
+			"payment_type": "Pay",
+			"party_type": "Supplier",
+			"party": doc.supplier,
+			"reference_no": ("in", receipts),
+			"unallocated_amount": (">", 0),
+		},
+		fields=["name", "unallocated_amount", "remarks"],
+		order_by="posting_date asc",
+	):
+		if left <= 0:
+			break
+		amount = min(left, payment.unallocated_amount)
+		pi.append(
+			"advances",
+			{
+				"reference_type": "Payment Entry",
+				"reference_name": payment.name,
+				"remarks": payment.remarks,
+				"advance_amount": payment.unallocated_amount,
+				"allocated_amount": amount,
+				"ref_exchange_rate": 1,
+			},
+		)
+		left = _q(left - amount)
 
 
 def _expense_item_described(description: str) -> str:
@@ -536,8 +745,11 @@ def _default_expense_account(company: str) -> str:
 	return frappe.db.get_value("Company", company, "default_expense_account") or ""
 
 
-def _distribute_discount(lines, discount: float) -> dict:
-	"""Proportional per-line shares of the CFDI header discount (cents exact)."""
+def _line_discounts(lines, discount: float) -> dict:
+	"""Discount of each line: its own in the XML, or a proportional share of the header's."""
+	own = {r.name: _q(r.discount or 0) for r in lines}
+	if abs(sum(own.values()) - _q(discount or 0)) < 0.02:
+		return own
 	shares: dict = {}
 	total_desc = _q(discount or 0)
 	if not total_desc:
@@ -569,6 +781,7 @@ def _add_tax_rows(pi, doc, settings) -> None:
 		pi.append(
 			"taxes",
 			{
+				"category": "Total",
 				"charge_type": "Actual",
 				"account_head": settings.iva_acreditable_account,
 				"tax_amount": _q(iva),
@@ -579,6 +792,7 @@ def _add_tax_rows(pi, doc, settings) -> None:
 		pi.append(
 			"taxes",
 			{
+				"category": "Total",
 				"charge_type": "Actual",
 				"account_head": settings.isr_retention_account,
 				"tax_amount": -_q(isr),
@@ -589,6 +803,7 @@ def _add_tax_rows(pi, doc, settings) -> None:
 		pi.append(
 			"taxes",
 			{
+				"category": "Total",
 				"charge_type": "Actual",
 				"account_head": settings.iva_retention_account,
 				"tax_amount": -_q(iva_ret),

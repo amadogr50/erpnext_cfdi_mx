@@ -65,6 +65,8 @@ def create_rule(
 	*,
 	supplier: str,
 	item: str | None = None,
+	item_name: str = "",
+	item_group: str = "",
 	is_inventory: bool = True,
 	conversion_factor: float = 1.0,
 	stock_uom: str | None = None,
@@ -75,7 +77,8 @@ def create_rule(
 ) -> dict:
 	"""Create a rule, auto-saving it from a mapping decision made by the user.
 
-	When `item` is omitted and is_inventory is True, a new Item is created.
+	When `item` is omitted and is_inventory is True, a new Item is created, called
+	`item_name` or, without it, as the CFDI describes it.
 	Returns the rule as a dict.
 	"""
 	doc = frappe.new_doc(RULE_LINK)
@@ -90,7 +93,7 @@ def create_rule(
 	doc.is_inventory = 1 if is_inventory else 0
 	if is_inventory:
 		if not item:
-			item = _auto_create_item(cfdi_description, stock_uom, tax_rate)
+			item = _auto_create_item(item_name or cfdi_description.title(), stock_uom, tax_rate, item_group)
 		doc.item = item
 		doc.stock_uom = stock_uom or frappe.db.get_value("Item", item, "stock_uom")
 		doc.conversion_factor = conversion_factor or 1.0
@@ -101,27 +104,25 @@ def create_rule(
 	return doc.as_dict()
 
 
-def _auto_create_item(description: str, stock_uom: str | None, tax_rate: str) -> str:
+def _auto_create_item(item_name: str, stock_uom: str | None, tax_rate: str, item_group: str = "") -> str:
 	"""Best-effort Item creation for a concept with no canonical item yet.
 
-	Naming: derived from the description to stay readable; uniqueness enforced
+	Its code is derived from the name to stay readable; uniqueness enforced
 	by appending a suffix when a collision occurs.
 	"""
-	base = _item_code_from(description)
+	base = _item_code_from(item_name)
 	item_code = base
 	suffix = 1
 	while frappe.db.exists("Item", item_code):
 		suffix += 1
 		item_code = f"{base}-{suffix}"
 
-	item_group = frappe.db.get_single_value("Products Settings", "default_item_group") or "All Item Groups"
-
 	item = frappe.get_doc(
 		{
 			"doctype": "Item",
 			"item_code": item_code,
-			"item_name": description.title(),
-			"item_group": item_group,
+			"item_name": item_name,
+			"item_group": item_group or "All Item Groups",
 			"stock_uom": stock_uom or "No(s)",
 			"is_stock_item": 1,
 			"is_purchase_item": 1,

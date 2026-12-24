@@ -9,7 +9,7 @@
 [![License](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 [![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg)](https://github.com/amadogr50/erpnext_cfdi_mx/pulls)
 
-*Sube un XML, parsea los conceptos, mapea contra tu catálogo y genera la recepción de mercancía, la factura de compra y el pago — al centavo.*
+*Sube un XML, parsea los conceptos, mapea contra tu catálogo y genera la factura de compra con su entrada a inventario y el pago — al centavo.*
 
 </div>
 
@@ -32,7 +32,7 @@ XML del proveedor
 └─────────┬─────────┘      (reglas automáticas por proveedor + descripción)
           ▼
 ┌───────────────────┐
-│  3. Crear compra  │  Purchase Receipt (stock) + Purchase Invoice (costo/IVA) + Payment Entry (pago)
+│  3. Crear compra  │  Purchase Invoice (stock/costo/IVA) + Payment Entry si ya está pagada
 └───────────────────┘
 ```
 
@@ -47,8 +47,10 @@ Sin copiar datos a mano, sin reconciliar totales: la factura cierra **exacta al 
   - o registrarlo como **gasto no inventariable** (cuenta de gasto).
 - **Factor de conversión nativo de ERPNext**: la línea de compra conserva la unidad del emisor (`1 Paquete × $90.52`) y ERPNext deriva el stock (`100 Unidades`) — sin redondeos fantasma. El rate nunca se diluye.
 - **Totales exactos**: simula el redondeo de `rate` a 2 decimales del servidor y absorbe los residuos (línea de ajuste o redistribución), validando que `grand_total == total del XML`.
-- **Impuestos mexicanos reales por línea**: IVA trasladado acreditable, ISR retenido (10%) e IVA retenido (2/3) con sus cuentas.
-- **Anti-duplicado por UUID** normalizado (los emisores varían mayúsculas/minúsculas).
+- **Ligado a lo que ya recibiste**: si la mercancía ya entró con un `Purchase Receipt`, la factura se liga a esa recepción y no vuelve a sumar inventario; si no, la propia factura le da entrada.
+- **Crédito y contado**: `PPD` queda por pagar; `PUE` registra el pago. Se puede cambiar al confirmar.
+- **Impuestos mexicanos reales por línea**: IVA trasladado acreditable, IEPS como parte del costo del artículo, ISR retenido (10%) e IVA retenido (2/3) con sus cuentas.
+- **Anti-duplicado por UUID**: también reconoce facturas de compra registradas a mano que lleven el UUID en sus observaciones.
 - **UI en el Desk (español)**: flujo Analizar → Resolver mapeos → Verificar y crear compra, con botones de acceso directo a los documentos generados.
 - **E2E autocontenido** con fixtures reales de proveedores mexicanos (valida GL balanceado, stock y PE).
 
@@ -72,7 +74,7 @@ Reinicia los procesos del sitio (`restart`) para que los workers tomen el nuevo 
 1. Crea un registro **CFDI Recibido** y adjunta el XML.
 2. **Analizar CFDI** → verás las líneas parseadas con el estado de mapeo.
 3. **Resolver mapeos** → liga cada concepto a un Item o cuenta de gasto (la regla se guarda sola para futuros CFDI del mismo proveedor).
-4. **Verificar y crear compra** → genera `Purchase Receipt` + `Purchase Invoice` + `Payment Entry` (PUE). El botón solo aparece cuando todas las líneas están resueltas y los datos son válidos.
+4. **Verificar y crear compra** → pregunta a qué compra recibida corresponde (si hay alguna que espera factura), si la mercancía ya llegó y si ya está pagada; genera la `Purchase Invoice` y, si aplica, el `Payment Entry`. El botón solo aparece cuando todas las líneas están resueltas y los datos son válidos.
 
 > El CFDI queda bloqueado como **Registrado**; cada UUID solo puede importarse una vez.
 
@@ -83,6 +85,9 @@ Reinicia los procesos del sitio (`restart`) para que los workers tomen el nuevo 
 3. Ejecuta `setup_tax` (desde el módulo) para crear las plantillas de impuestos MX (`MX Compra IVA 16%`, `MX Compra Sin IVA`, retenciones, e item templates IVA 16%/0%) contra tus cuentas de impuestos.
 4. Si usas conversiones de unidad, registra las claves SAT en `CFDI UOM Map` para que la compra reutilice tus UOMs existentes (p. ej. `H87 → Unidades`, `KGM → Kg`, `XPK → Paquete`). `_purchase_uom` consulta este mapa antes de crear una UOM nueva por etiqueta.
 
+5. Para que cada grupo de artículos entre a su propio almacén, pon el almacén en el `Item Group` (Valores por defecto). Sin él se usa el de `CFDI Mapper Settings`.
+6. Para ligar facturas a recepciones con otro precio, en `Buying Settings`: desactiva `Maintain Same Rate Throughout the Purchase Cycle` y activa `Set Landed Cost Based on Purchase Invoice Rate`. ERPNext corrige el costo con su recálculo programado (cada hora).
+
 ## Cómo funciona por dentro
 
 | Módulo | Responsabilidad |
@@ -90,7 +95,8 @@ Reinicia los procesos del sitio (`restart`) para que los workers tomen el nuevo 
 | `parser.py` | CFDI 4.0 → estructura de conceptos + impuestos (namespace-agnostic) |
 | `normalizer.py` | Canoniza descripciones y detecta empaques ("C/100", "3/980 ML") |
 | `mapper.py` | Reglas `(RFC, descripción)` → Item / gasto / factor de conversión |
-| `import_service.py` | Pipeline analyze → preview → confirm, construcción de PR/PI/PE al centavo |
+| `matching.py` | Reparte las líneas de la factura entre las recepciones que esperan factura |
+| `import_service.py` | Pipeline analyze → preview → confirm, construcción de factura y pago al centavo |
 | `tax_setup.py` | Auto-configura el esquema fiscal MX (IVA acreditable, retenciones, plantillas) |
 | `api.py` | Endpoints whitelisted usados por el Desk |
 
@@ -101,6 +107,15 @@ Lección de diseño clave del mapeo: **`ClaveProdServ` no es una llave estable**
 ```bash
 # dentro del contenedor/bench con fixtures en /tmp/cfdi-fixtures/
 bench --site cfdi-test.local execute erpnext_cfdi_mx.tests.e2e.run
+```
+
+```bash
+# reparto entre recepciones, sin bench
+python3 erpnext_cfdi_mx/tests/test_matching.py
+# factor sugerido, sin bench
+python3 erpnext_cfdi_mx/tests/test_normalizer.py
+# recepción antes de la factura, crédito, IEPS, duplicados… en un sitio de pruebas ya configurado; no deja nada guardado
+bench --site cfdi-test.local execute erpnext_cfdi_mx.tests.purchases.run
 ```
 
 El E2E crea una empresa mexicana mínima, importa los XML reales, mapea todo, registra las compras y verifica que cada factura cierre exacta, con GL balanceado, stock ledger correcto y pago aplicado.
