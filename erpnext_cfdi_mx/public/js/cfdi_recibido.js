@@ -212,45 +212,79 @@ window.cfdi = {
 	},
 
 	confirm_register(frm) {
+		frappe.call({
+			method: "erpnext_cfdi_mx.cfdi_mx.api.receipt_candidates",
+			args: { cfdi_name: frm.doc.name },
+			callback: (r) => cfdi.show_confirm(frm, r.message || []),
+		});
+	},
+
+	show_confirm(frm, candidates) {
+		const NONE = __("Ninguna, es una compra nueva");
+		const labels = candidates.map(
+			(c) => `${c.purchase_receipt} · ${c.date} · ${format_currency(c.total)}${c.exact ? " · " + __("coincide") : ""}`
+		);
 		const d = new frappe.ui.Dialog({
 			title: __("Confirmar compra"),
 			fields: [
 				{
+					fieldname: "receipt",
+					fieldtype: "Select",
+					label: __("¿De qué compra ya recibida es esta factura?"),
+					options: ["", ...labels, NONE].join("\n"),
+					reqd: candidates.length ? 1 : 0,
+					hidden: candidates.length ? 0 : 1,
+				},
+				{
 					fieldname: "receive_stock",
 					fieldtype: "Check",
-					label: __("Recibir mercancía (crear Purchase Receipt)"),
+					label: __("La mercancía ya llegó (entra al inventario)"),
 					default: 1,
+					depends_on: candidates.length ? `eval:doc.receipt===${JSON.stringify(NONE)}` : "",
 				},
-				{ fieldtype: "HTML", fieldname: "summary" },
+				{
+					fieldname: "paid",
+					fieldtype: "Check",
+					label: __("Ya está pagada"),
+					default: frm.doc.metodo_pago === "PPD" ? 0 : 1,
+				},
 			],
 			primary_action_label: __("Crear compra"),
 			primary_action(values) {
+				const chosen = candidates[labels.indexOf(values.receipt)];
 				frappe.call({
 					method: "erpnext_cfdi_mx.cfdi_mx.api.confirm",
-					args: { cfdi_name: frm.doc.name, receive_stock: values.receive_stock ? "1" : "0" },
+					args: {
+						cfdi_name: frm.doc.name,
+						receive_stock: values.receive_stock ? "1" : "0",
+						purchase_receipts: JSON.stringify(chosen ? [chosen.purchase_receipt] : []),
+						paid: values.paid ? "1" : "0",
+					},
 					freeze: true,
-					freeze_message: __("Creando compra (PR/PI/PE)…"),
+					freeze_message: __("Creando compra…"),
 					callback(r) {
 						d.hide();
 						const msg = r.message || {};
 						frappe.show_alert(
 							{
-								message: __("Compra registrada: PR {0} · PI {1} · PE {2}", [msg.purchase_receipt || "—", msg.purchase_invoice, msg.payment_entry]),
+								message: __("Compra registrada: factura {0} · pago {1}", [msg.purchase_invoice, msg.payment_entry || "—"]),
 								indicator: "green",
 								seconds: 12,
 							},
-							frm.reload_doc()
+							12
 						);
-					},
-					error(r) {
-						frappe.msgprint(r && r.message ? r.message : __("No se pudo crear la compra."));
+						if ((msg.not_received || []).length) {
+							frappe.msgprint(
+								__("Facturado y aún sin recibir: {0}", [
+									msg.not_received.map((i) => `${i.item} (${i.qty} ${i.stock_uom})`).join(", "),
+								])
+							);
+						}
+						frm.reload_doc();
 					},
 				});
 			},
 		});
-		d.fields_dict.summary.$wrapper.html(
-			`<p style="margin-top:-6px">Se generará la recepción de mercancía (si aplica), la factura de compra y el pago, contra las reglas ya guardadas.</p>`
-		);
 		d.show();
 	},
 };

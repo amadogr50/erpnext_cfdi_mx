@@ -103,13 +103,14 @@ def suggest_factor(description: str, target_uom_label: Optional[str] = None) -> 
 
 
 def _scale_for_target(target: str) -> Optional[float]:
-	if target in ("KG", "KGS", "KGM", "KILO", "KILOGRAMO"):
+	# ERPNext ships its units in English ("Litre", "Gram"), so both names count.
+	if target in ("KG", "KGS", "KGM", "KILO", "KILOGRAMO", "KILOGRAM"):
 		return 1000.0
-	if target in ("G", "GR", "GRAMO"):
+	if target in ("G", "GR", "GRAMO", "GRAM"):
 		return 1.0
-	if target in ("L", "LT", "LTR", "LITRO"):
+	if target in ("L", "LT", "LTR", "LITRO", "LITRE", "LITER"):
 		return 1000.0
-	if target in ("ML", "MILILITRO"):
+	if target in ("ML", "MILILITRO", "MILLILITRE", "MILLILITER"):
 		return 1.0
 	return None
 

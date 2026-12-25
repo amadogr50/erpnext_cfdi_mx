@@ -359,7 +359,7 @@ def run():
 				f"confirm_and_register falló para {fname}: {exc}\n"
 				f"PI reciente: {diag_pi}\nPI por folio/uuid: {pi_cur}\nreferencias PE: {pe_draft}"
 			) from exc
-		print(f"  REGISTRADO: PR={res['purchase_receipt']} PI={res['purchase_invoice']} PE={res['payment_entry']}")
+		print(f"  REGISTRADO: PI={res['purchase_invoice']} PE={res['payment_entry']}")
 
 		# ---- validations ----
 		pi = frappe.get_doc("Purchase Invoice", res["purchase_invoice"])
@@ -388,11 +388,13 @@ def run():
 			raise AssertionError(
 				f"GL desbalanceado para {pi.name}: d={gl.get('d')} c={gl.get('c')}\n{gl_rows}"
 			)
-		if res["purchase_receipt"]:
-			pr = frappe.get_doc("Purchase Receipt", res["purchase_receipt"])
-			assert pr.docstatus == 1, "PR no submitida"
-			sle = frappe.db.get_all("Stock Ledger Entry", filters={"voucher_no": pr.name}, fields=["sum(actual_qty) as q"])
+		if pi.update_stock:
+			sle = frappe.db.get_all("Stock Ledger Entry", filters={"voucher_no": pi.name}, fields=["sum(actual_qty) as q"])
 			print(f"  stock ledger qty: {sle[0]['q'] if sle else 0}")
+		if not res["payment_entry"]:
+			frappe.db.commit()
+			print(f"  ✓ PI {pi.name} total {pi.grand_total} == CFDI {doc.total}; GL balanced; por pagar")
+			continue
 		pe = frappe.get_doc("Payment Entry", res["payment_entry"])
 		assert pe.docstatus == 1 and abs(pe.paid_amount - doc.total) < 0.02, "PE inconsistente"
 		frappe.db.commit()  # keep the generated docs inspectable if a later check fails
